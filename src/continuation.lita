@@ -1,0 +1,308 @@
+import "std/libc"
+import "std/mem"
+import "std/string"
+import "std/string/builder"
+import "std/string/buffer"
+import "std/assert"
+
+import "liburing"
+import "posix"
+import "std/net/posix_socket"
+
+public typedef func (*Continuation) : ContinuationResult as ContinuationFunction;
+
+public enum ContinuationState {
+    BLOCKED  = 0,
+    ERROR    = 1,
+    SUCCESS  = 2,
+}
+
+public struct Continuation {
+    allocator: *const Allocator
+    dispatcher: *Dispatcher
+
+    state: u32
+    stack: *void
+    op: AsyncOp
+
+    parent: *Continuation
+
+    // the continuation function
+    callback: ContinuationFunction
+}
+
+public struct ContinuationResult {
+    state: ContinuationState
+    result: *void
+}
+
+public struct OpenFileStack {
+    fileName: *const char
+    mode: i32
+    fd: i32
+}
+
+public func OpenFileCont(cont: *Continuation) : ContinuationResult {
+    var stack = cont.stack as (*OpenFileStack)
+    return OpenFile(
+        cont,
+        stack.fileName,
+        stack.mode
+    )
+}
+
+public func OpenFile(
+    cont: *Continuation,
+    fileName: *const char,
+    mode: i32
+) : ContinuationResult {
+    assert(cont != null)
+
+    switch(cont.state) {
+        case 0: {
+            var op = &cont.op
+            op.continuation = cont
+            op.opcode = Opcode.OPEN_FILE
+            op.openFile.dirfd = AT_FDCWD
+            op.openFile.path = fileName
+            op.openFile.flags = 0
+            op.openFile.mode = mode
+            op.openFile.fd = 0
+
+            cont.dispatcher.submit(
+                op
+            )
+
+            cont.state += 1
+
+            return ContinuationResult {
+                .state = ContinuationState.BLOCKED
+            }
+        }
+        case 1: {
+            var op = &cont.op
+            // TODO: Check error
+
+            var stack = cont.stack as (*OpenFileStack)
+            stack.fd = op.openFile.fd
+
+            return ContinuationResult {
+                .state = ContinuationState.SUCCESS,
+                .result = (op.openFile.fd as (usize)) as (*void)
+            }
+        }
+        default: assert(false)
+    }
+}
+
+
+public struct ReadFileStack {
+    fd: i32
+    buffer: *char
+    length: u32
+    offset: u64
+
+    bytesRead: u32
+}
+
+public func ReadFileCont(cont: *Continuation) : ContinuationResult {
+    var stack = cont.stack as (*ReadFileStack)
+    return ReadFile(
+        cont,
+        stack.fd,
+        stack.buffer,
+        stack.length,
+        stack.offset
+    )
+}
+
+public func ReadFile(
+    cont: *Continuation,
+    fd: i32,
+    buffer: *char,
+    length: u32,
+    offset: u64
+) : ContinuationResult {
+    assert(cont != null)
+
+    switch(cont.state) {
+        case 0: {
+            var op = &cont.op
+            op.continuation = cont
+            op.opcode = Opcode.READ_FILE
+            op.readFile.fd = fd
+            op.readFile.buffer = buffer
+            op.readFile.length = length
+            op.readFile.offset = offset
+            op.readFile.bytesRead = 0
+
+            cont.dispatcher.submit(
+                op
+            )
+
+            cont.state += 1
+            return ContinuationResult {
+                .state = ContinuationState.BLOCKED
+            }
+        }
+        case 1: {
+            var op = &cont.op
+
+            var stack = cont.stack as (*ReadFileStack)
+            stack.bytesRead = op.readFile.bytesRead
+
+            return ContinuationResult {
+                .state = ContinuationState.SUCCESS,
+                .result = (op.readFile.bytesRead as (usize)) as (*void)
+            }
+        }
+        default: assert(false)
+    }
+}
+
+/// ==============================
+//   Dispatcher
+/// ==============================
+
+
+public enum Opcode {
+    OPEN_FILE,
+    READ_FILE,
+}
+
+public struct AsyncOp {
+    continuation: *Continuation
+    opcode: Opcode
+    union {
+        struct openFile {
+            // inputs
+            dirfd: i32
+            path: *const char
+            flags: i32
+            mode: i32
+
+            // outputs
+            fd: i32
+        }
+        struct readFile {
+            fd: i32
+            buffer: *char
+            length: u32
+            offset: u64
+
+            // outputs
+            bytesRead: u32
+        }
+    }
+}
+
+
+public struct Dispatcher {
+    ring: io_uring
+}
+
+public func (this: *Dispatcher) init() {
+
+    var params = io_uring_params {}
+    params.flags |= IORING_SETUP_SINGLE_ISSUER
+    params.flags |= IORING_SETUP_COOP_TASKRUN
+    params.flags |= IORING_SETUP_DEFER_TASKRUN
+    params.flags |= IORING_SETUP_SUBMIT_ALL
+
+    var ioStatus = io_uring_queue_init_params(32, &this.ring, &params)
+    if(ioStatus != 0) {
+        printf("Error initializing the io_uring queue: %d\n", ioStatus)
+        return;
+    }
+}
+
+public func (this: *Dispatcher) destroy() {
+    io_uring_queue_exit(&this.ring)
+}
+
+public func (this: *Dispatcher) submit(op: AsyncOp) {
+    var sqe = io_uring_get_sqe(&this.ring)
+    assert(sqe!=null)
+
+    io_uring_sqe_set_data(
+        sqe,
+        op.continuation as (*void)
+    )
+
+    switch(op.opcode) {
+        case Opcode.OPEN_FILE: {
+            io_uring_prep_openat(
+                sqe,
+                op.openFile.dirfd,
+                op.openFile.path,
+                op.openFile.flags,
+                op.openFile.mode
+            )
+            break
+        }
+        case Opcode.READ_FILE: {
+            io_uring_prep_read(
+                sqe,
+                op.readFile.fd,
+                op.readFile.buffer,
+                op.readFile.length,
+                op.readFile.offset
+            )
+            break
+        }
+        default: assert(false)
+    }
+
+    io_uring_submit(&this.ring)
+}
+
+public func (this: *Dispatcher) wait() {
+    var cqe: *io_uring_cqe
+
+    io_uring_wait_cqe(&this.ring, &cqe)
+
+    if(cqe.res >= 0) {
+        var cont = io_uring_cqe_get_data(cqe) as (*Continuation)
+        assert(cont != null)
+
+        switch(cont.op.opcode) {
+            case Opcode.OPEN_FILE: {
+                cont.op.openFile.fd = cqe.res
+                break
+            }
+            case Opcode.READ_FILE: {
+                cont.op.readFile.bytesRead = cqe.res
+                break
+            }
+            default: assert(false)
+        }
+
+        var result = cont.callback(cont)
+        switch(result.state) {
+            case ContinuationState.BLOCKED: {
+                // continue to wait
+                break
+            }
+            case ContinuationState.ERROR: {
+                // TODO
+                break
+            }
+            case ContinuationState.SUCCESS: {
+                // we've completed this continuation
+                // now call the parent continuation
+                // if there is any
+                if(cont.parent) {
+                    cont.parent.callback(cont.parent)
+                }
+                break
+            }
+            default: assert(false)
+        }
+
+
+    } else {
+        printf("Failure to read CQE: %d %s\n", cqe.res, strerror(-cqe.res))
+    }
+
+    io_uring_cqe_seen(&this.ring, cqe);
+}

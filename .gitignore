@@ -1,0 +1,10 @@
+bin/coroutines
+bin/coroutines.c
+.pkgs/liburing/v0.0.2/.litac_pkg
+.pkgs/
+*.log
+bin/*.log
+notes.txt
+*.out.*
+perf.data
+.build.json

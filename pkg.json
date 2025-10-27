@@ -1,0 +1,32 @@
+
+{
+    "name" : "coroutines",
+    "version" : "0.0.1",
+    "type" : "executable",
+    "repo" : "",
+
+    "build_command" : {
+        // TARGET (debug|release|default)
+        "default" : {
+            // OS (linux|mac|windows|default)
+            "default" : {
+                // ARCH (x86|x64|arm32|arm64|default)
+                "default" : {
+                    "cc" : "clang",
+                    "cc_options" : "-std=gnu99 -fsanitize=undefined,address %input% -o %output% -D_CRT_SECURE_NO_WARNINGS",
+                    "lita_options" : ""
+                }
+            }
+        }
+    },
+
+    "dependencies": [
+        {
+            "name" : "liburing",
+            "version" : "v0.0.3",
+            "repo": "file:///home/tony/projects/libio_uring"
+            // "repo" : "https://github.com/tonysparks/liburing"
+        }
+    ],
+
+}
